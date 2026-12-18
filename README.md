@@ -1,135 +1,109 @@
 # FactFlow (MCIE) — Multimodal Claim Intelligence Engine
 
-Final-year project: a two-tap Android overlay bubble that lets someone
-verify a claim made in a short-form video (Reels/Shorts-style) without
-leaving the app they're scrolling in. Tap once to record a clip, tap again
-to stop and send it for verification, tap a third time to see the verdict.
+**FactFlow** is an on-screen, real-time fact-checking assistant for Android designed around a single goal: *verify what you watch, without leaving it.*
 
-**Team:** Shreyas (backend + MCIE/VPG pipeline, Android bubble/capture) ·
-Sahil Naik · Sarthak Mhatre
+While browsing short-form videos (Instagram Reels, YouTube Shorts, news clips), a floating overlay bubble captures a short clip of screen + audio with a single tap-to-start / tap-to-stop flow, sends it to an asynchronous Python FastAPI backend, runs multimodal preprocessing and claim intelligence (**MCIE**), and returns a search-grounded verdict (`TRUE`, `FALSE`, `MISLEADING`, or `INCONCLUSIVE`) with confidence scores, concise summaries, and verifiable source links right over the active app.
+
+**Team:** Shreyas Padwal · Sahil Naik · Sarthak Mhatre  
 **Guide:** Ms. Nikita Saindane
 
 ---
 
-## 1. How the pieces fit together
+## 1. System Architecture
 
+```text
+Android Client (Kotlin & Jetpack Compose)
+  ├── Floating Overlay Bubble (SYSTEM_ALERT_WINDOW)
+  ├── Foreground Capture Service (MediaProjection + AudioRecord / Internal Audio)
+  └── Dashboard, History, What's Upcoming & Runtime Settings UI
+          │
+          │  HTTPS / REST (LAN or Cloudflare Tunnel reverse proxy)
+          ▼
+FastAPI Backend (Python 3.11, Uvicorn, SQLAlchemy + SQLite)
+  ├── Ingestion & Polling: /api/v1/clips, /api/v1/captures, /status, /verdict, /history
+  ├── Live Evaluator Web UI: /dashboard, /api/v1/dashboard/{stats,live,clip}
+  │
+  ├── 1. Preprocessing Pipeline
+  │     ├── FFmpeg (16 kHz audio demux + keyframe extraction)
+  │     ├── Whisper.cpp (offline speech-to-text, optional graceful fallback)
+  │     └── PaddleOCR (on-screen caption & banner text extraction)
+  │
+  ├── 2. MCIE — Multimodal Claim Intelligence Engine (backend/app/mcie/)
+  │     ├── timeline_alignment.py & context_builder.py
+  │     ├── visual_context.py (Gemini Vision scene description)
+  │     ├── explicit_claim_detector.py (spaCy + rule-based detection)
+  │     ├── implied_claim_detector.py (LLM-assisted implicit/contextual claims)
+  │     ├── claim_ranker.py, entity_extraction.py, verification_target_selector.py
+  │     └── confidence_estimator.py
+  │
+  ├── 3. VPG — Verification Package Generator (backend/app/vpg/)
+  │     └── query_generator.py, keyframe_selector.py, metadata_attachment.py
+  │
+  └── 4. External Reasoning (backend/app/reasoning/gemini_client.py)
+        └── Google Gemini API + Google Search Grounding (strict JSON schema + URLs)
+                │
+                ▼
+      SQLite Relational Storage (clips → claims → verification_packages → verdicts)
 ```
-Android bubble (two-tap capture)
-        │  screen + mic recording (MediaProjection)
-        ▼
-Backend upload endpoint  ──►  Preprocessing (FFmpeg + PaddleOCR + Whisper.cpp)
-                                        │
-                                        ▼
-                              MCIE (claim detection, entity
-                              extraction, confidence scoring)
-                                        │
-                                        ▼
-                         VPG — Verification Package Generator
-                         (query + keyframe + metadata assembly)
-                                        │
-                                        ▼
-                         Gemini reasoning call (web-grounded)
-                                        │
-                                        ▼
-                    Verdict stored + polled by the app + shown in popup
+
+---
+
+## 2. Implemented Features
+
+### Android Client (`android/`)
+* **Floating Overlay Bubble (`BubbleService`, `BubbleComposeView`):** System-level Compose overlay with live visual states (ready, recording, processing, verdict color rings) and expandable quick-summary + full-report popups.
+* **Non-Root Screen & Audio Capture (`CaptureService`, `AudioCaptureManager`, `InternalAudioRecorder`):** Hardware screen capture via `MediaProjection` paired with microphone/internal audio capture.
+* **Your Activity Dashboard (`MainActivity`):** Displays total processed clips, proportional distribution bar, and live verdict counts (`True`, `Misleading`, `False`) synced with `/api/v1/dashboard/stats`.
+* **Full History & Sharing (`HistoryScreen`, `FactCheckShareHelper`):** Browse past verifications, inspect source citations, and share formatted fact-check summaries.
+* **In-App Settings (`SettingsScreen`, `FactFlowApp`):** Dynamically configure the **Backend URL** (localhost emulator, LAN IP, or `https://*.trycloudflare.com` tunnel), toggle **Google Search Grounding**, select the Gemini model (`gemini-flash-lite-latest`, `gemini-3.5-flash`, `gemini-3.8-flash`), or provide a custom API key at runtime—without recompiling.
+* **What's Upcoming (`WhatsUpcomingScreen`):** Roadmap view outlining Phase-2 capabilities (deepfake/voice-clone forensics, semantic caching, on-device SLM pre-filtering).
+
+### FastAPI Backend (`backend/`)
+* **Async Pipeline Orchestration (`routes.py`, `main.py`):** Non-blocking multipart clip/capture ingestion (`202 Accepted`) with stage tracking (`speech` → `mcie` → `vpg` → `reasoning` → `completed`).
+* **Local Multimodal Preprocessing:** FFmpeg audio/keyframe splitting, local Whisper.cpp speech transcription (with automatic OCR-only fallback if unconfigured), and PaddleOCR text extraction.
+* **Full MCIE + VPG + Grounded Reasoning:** Combines explicit spaCy/lexical rules, Gemini Vision visual context, and LLM-assisted implied-claim extraction with early-exit optimization before dispatching a compact verification package to Gemini with Search Grounding.
+* **Live Web Dashboard (`/dashboard`):** Interactive visual pipeline inspector showing live clip telemetry, extracted keyframes, transcripts, OCR text, and verdicts.
+* **4-Table Relational Persistence (`schemas.py`, `session.py`):** Normalized SQLite schema tracking `clips`, `claims`, `verification_packages`, and `verdicts`.
+
+---
+
+## 3. Remote Device Connectivity (Cloudflare Tunnel)
+
+Physical Android phones on mobile data or separate Wi-Fi networks can connect securely to a locally hosted backend using a **Cloudflare Quick Tunnel** (`cloudflared`), with zero router port forwarding:
+
+```powershell
+# Terminal 1: Start FastAPI backend on port 8000
+cd backend
+.\run_factflow_backend.bat
+
+# Terminal 2: Expose port 8000 over HTTPS
+cloudflared tunnel --url http://localhost:8000
 ```
 
-Two folders, run independently:
-- `backend/` — FastAPI + SQLite. Does preprocessing, claim detection, and
-  the reasoning call.
-- `android/` — Kotlin/Compose. The floating bubble, screen capture, upload,
-  polling, and the verdict popup / history screen.
-
-**Full setup instructions are in [`HOW_TO_RUN.md`](./HOW_TO_RUN.md)** —
-that's the file to follow to actually get this running on your machine,
-from a completely fresh Windows install. This README is about *what state
-the project is in* and *who's doing what next*, not step-by-step setup.
+Copy the generated `https://*.trycloudflare.com` URL and paste it directly into **FactFlow → Settings → Backend URL** on any Android device.
 
 ---
 
-## 2. Current state — what's real vs. what's still a stub
+## 4. Test Suite (`backend/tests/`)
 
-**Fully working:**
-- Backend API, database, upload handling
-- FFmpeg audio extraction + keyframe extraction
-- PaddleOCR on-screen text extraction
-- MCIE: rule-based explicit claim detection (spaCy), entity extraction,
-  the weighted confidence-scoring algorithm, verification-target selection
-- VPG: query generation, keyframe selection, metadata assembly
-- Gemini reasoning call — real API call with search grounding (needs a
-  `GEMINI_API_KEY`; falls back to a logged `INCONCLUSIVE` verdict without
-  one rather than erroring)
-- Android: bubble overlay, drag, tap state machine, the full
-  notification → overlay → mic → screen-capture permission chain, **real**
-  `MediaProjection` screen+mic recording, upload, status polling, verdict
-  popup, history screen
-- Backend test suite covers preprocessing, OCR, and the MCIE/VPG pipeline
-  stages (`backend/tests/`)
+Automated backend tests cover API helpers, capture routes, preprocessing, OCR, MCIE context/improvements, pipeline integration, and dashboard endpoints:
+* `test_api_helpers.py`
+* `test_capture.py`
+* `test_captures_route.py`
+* `test_context_builder.py`
+* `test_dashboard.py`
+* `test_mcie_improvements.py`
+* `test_ocr.py`
+* `test_pipeline.py`
+* `test_preprocessing.py`
 
-**Still a stub:**
-- **Implied claim detection** (`app/mcie/implied_claim_detector.py`) always
-  returns an empty list. Explicit (directly stated) claims are detected for
-  real; claims that are implied rather than stated outright are not yet
-  caught at all.
-
-**Optional, degrades gracefully rather than blocking anything:**
-- **Whisper.cpp speech transcription** — real when a `whisper-cli` binary +
-  ggml model are configured; if not, the pipeline just proceeds OCR-only
-  (no speech transcript) instead of failing the clip.
+Run tests from `backend/` with your virtual environment active:
+```powershell
+pytest
+```
 
 ---
 
-## 3. Known issues / rough edges
+## 5. Getting Started
 
-- No automated tests yet for `app/reasoning/gemini_client.py`'s actual API
-  call path, or for anything under `app/vpg/` in isolation — only the
-  combined pipeline test in `tests/test_pipeline.py`.
-- `android/app/src/main/assets/sample_clip.mp4` (the old stand-in clip used
-  before real screen capture existed) is still bundled in the repo and no
-  longer referenced anywhere — safe to delete, just hasn't been cleaned up.
-- Gemini reasoning quality hasn't been evaluated against a real set of
-  claims/clips yet — prompt and verdict-parsing robustness (retries, edge
-  cases in the JSON response) could use dedicated testing.
-- Only tested on the emulator so far; the LAN-IP swap for a physical device
-  (noted in `HOW_TO_RUN.md` Step 9) hasn't been verified end-to-end.
-- No CI (GitHub Actions or similar) running the backend test suite yet.
-
----
-
-## 4. Suggested task split
-
-Shreyas has been carrying backend + MCIE/VPG + the Android capture/bubble
-work solo up to this point. Rough split for the next phase — reassign
-freely based on who wants what, this is just a starting point so nothing
-falls through the cracks:
-
-**Person A — Implied claim detection (MCIE)**
-- Implement `app/mcie/implied_claim_detector.py` for real (currently
-  returns `[]` unconditionally).
-- Add test cases to `tests/test_pipeline.py` alongside the existing
-  explicit-claim-detector tests.
-
-**Person B — Reasoning quality + backend test coverage**
-- Evaluate `app/reasoning/gemini_client.py` against a range of real clips
-  once a `GEMINI_API_KEY` is available; tune the system prompt / VPG query
-  wording in `app/vpg/query_generator.py` if verdicts are weak or
-  inconsistent.
-- Add tests for the Gemini client's JSON-parsing/retry logic and for the
-  `app/vpg/` modules individually.
-
-**Shreyas — Android polish + integration**
-- Physical-device testing (LAN IP path), permission-chain edge cases
-  (rotation, notification dismissal mid-recording), and general
-  integration between backend changes and the app.
-- Repo maintenance, README/HOW_TO_RUN upkeep, final report/demo prep.
-
-Adjust this however makes sense once everyone's looked at the code —
-the point is just to have a starting division on record.
-
----
-
-## 5. Getting started
-
-See **[`HOW_TO_RUN.md`](./HOW_TO_RUN.md)** for the full Windows setup guide
-(Python, FFmpeg, Gemini API key, optional Whisper.cpp, Android Studio, and
-how to actually test the bubble end-to-end).
+See **[`HOW_TO_RUN.md`](./HOW_TO_RUN.md)** for the full step-by-step setup guide covering Python 3.11, FFmpeg, `run_factflow_backend.bat`, Gemini API keys, optional Whisper.cpp, Cloudflare Tunnel, Android Studio, and Git workflow.

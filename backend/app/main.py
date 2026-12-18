@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
 from app.api.routes import router
+from app.api.dashboard import dashboard_router
 from app.db.session import init_db
 from app.config import ensure_runtime_directories
 
@@ -41,3 +42,14 @@ app.add_middleware(
 )
 
 app.include_router(router)
+app.include_router(dashboard_router)
+
+@app.get("/")
+async def root():
+    return {
+        "status": "online",
+        "app": "FactFlow API",
+        "version": "2.0.0",
+        "docs": "/docs",
+        "dashboard": "/dashboard",
+    }

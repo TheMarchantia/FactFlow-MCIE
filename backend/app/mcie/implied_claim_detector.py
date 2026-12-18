@@ -109,7 +109,12 @@ def _extract_json(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-async def run(cb_out: Dict[str, Any], vc_out: Dict[str, Any]) -> Dict[str, Any]:
+async def run(
+    cb_out: Dict[str, Any],
+    vc_out: Dict[str, Any],
+    api_key_override: Optional[str] = None,
+    model_override: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Detect implied and multimodal claims (Section 6.6).
 
@@ -132,7 +137,7 @@ async def run(cb_out: Dict[str, Any], vc_out: Dict[str, Any]) -> Dict[str, Any]:
     if not speech_text and not ocr_text and (not visual_context or visual_context == "Video footage."):
         return {"implied_claims": []}
 
-    api_key = GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")
+    api_key = (api_key_override or "").strip() or GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")
     if not api_key:
         logger.info("GEMINI_API_KEY unset; implied claim detection returning empty claims.")
         return {"implied_claims": []}
@@ -149,7 +154,7 @@ async def run(cb_out: Dict[str, Any], vc_out: Dict[str, Any]) -> Dict[str, Any]:
 
     import httpx
 
-    model = os.getenv("FACTFLOW_CLAIM_MODEL", os.getenv("FACTFLOW_GEMINI_MODEL", GEMINI_MODEL))
+    model = (model_override or "").strip() or os.getenv("FACTFLOW_CLAIM_MODEL", os.getenv("FACTFLOW_GEMINI_MODEL", GEMINI_MODEL))
     url = f"{_API_BASE}/{model}:generateContent"
     params = {"key": api_key}
     headers = {"Content-Type": "application/json"}

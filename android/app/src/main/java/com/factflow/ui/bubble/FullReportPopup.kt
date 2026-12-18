@@ -11,55 +11,144 @@ import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.OvershootInterpolator
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.factflow.network.ClaimVerdict
 import com.factflow.network.Source
 import com.factflow.network.VerdictResponse
+import com.factflow.util.FactCheckShareHelper
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
  * The "Full Verification Report" screen described in Section 4.7 -- reached
- * from VerdictPopup's "View Full Details" button. Per the architecture doc,
- * this stays an overlay above the host app rather than launching a separate
- * Activity, preserving the core design principle that the user never has to
- * leave the app they were using to inspect a result.
- *
- * The doc's example content also mentions an "evidence timeline" and
- * "reverse-image or source matches" -- those aren't rendered here because
- * the current backend's VerdictResponse/ClaimVerdict schema (Chapter 12)
- * doesn't carry that data yet. This screen shows every field the backend
- * actually returns today (full claim, full summary, confidence, and the
- * COMPLETE source list rather than VerdictPopup's 3-source preview) and is
- * structured so the extra sections can be added once those fields exist.
+ * from VerdictPopup's "Show more" button. Renders an overlay above the host app,
+ * matching the same frosted liquid-glass transparency as the compact card and
+ * allowing smooth dragging anywhere across the screen.
  */
 class FullReportPopup(private val context: Context) {
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var popupView: View? = null
 
-    fun show(verdict: VerdictResponse, onClose: () -> Unit) {
+    /** Custom layout that intercepts drag gestures anywhere on the card while preserving button taps and internal scrolling. */
+    private class DraggableCardLayout(
+        context: Context,
+        private val windowManager: WindowManager,
+        private val params: WindowManager.LayoutParams
+    ) : LinearLayout(context) {
+        var scrollView: ScrollView? = null
+        private var startX = 0
+        private var startY = 0
+        private var touchDownX = 0f
+        private var touchDownY = 0f
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = params.x
+                    startY = params.y
+                    touchDownX = ev.rawX
+                    touchDownY = ev.rawY
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - touchDownX
+                    val dy = ev.rawY - touchDownY
+                    val dist = hypot(dx.toDouble(), dy.toDouble())
+                    if (dist > touchSlop) {
+                        val scroll = scrollView
+                        if (scroll == null) return true
+
+                        // Check if content actually overflows and needs vertical scrolling
+                        val canScrollVertically = scroll.canScrollVertically(1) || scroll.canScrollVertically(-1)
+                        if (!canScrollVertically) {
+                            // Fits on screen without scrolling: ANY drag moves the card!
+                            return true
+                        }
+                        // Dominant horizontal drag moves the card
+                        if (abs(dx) > abs(dy) * 1.2f) {
+                            return true
+                        }
+                        // Drag starting outside the ScrollView (header, handle, close button, margins) moves the card
+                        val location = IntArray(2)
+                        scroll.getLocationOnScreen(location)
+                        val inScrollX = ev.rawX >= location[0] && ev.rawX <= (location[0] + scroll.width)
+                        val inScrollY = ev.rawY >= location[1] && ev.rawY <= (location[1] + scroll.height)
+                        if (!inScrollX || !inScrollY) {
+                            return true
+                        }
+                    }
+                }
+            }
+            return super.onInterceptTouchEvent(ev)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> return true
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - touchDownX
+                    val dy = event.rawY - touchDownY
+                    params.x = (startX + dx).roundToInt()
+                    params.y = (startY + dy).roundToInt()
+                    runCatching { windowManager.updateViewLayout(this, params) }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> return true
+            }
+            return super.onTouchEvent(event)
+        }
+    }
+
+    fun show(verdict: VerdictResponse, onShowLess: () -> Unit, onClose: () -> Unit) {
         if (popupView != null) return
 
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+        }
+        val metrics = DisplayMetrics().also {
+            @Suppress("DEPRECATION") windowManager.defaultDisplay.getRealMetrics(it)
+        }
+        val width = minOf(dp(360), (metrics.widthPixels * 0.92f).roundToInt())
+        val height = minOf(dp(580), (metrics.heightPixels * 0.78f).roundToInt())
+
+        val params = WindowManager.LayoutParams(
+            width, height, overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            android.graphics.PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = (metrics.widthPixels - width) / 2
+            y = (metrics.heightPixels - height) / 2
+        }
+
         val claim = verdict.claims.firstOrNull()
-        val root = LinearLayout(context).apply {
+        val accent = VerdictTheme.accent(claim?.verdict)
+        val root = DraggableCardLayout(context, windowManager, params).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(16), dp(22), dp(20))
-            background = roundedBackground(
-                intArrayOf(Color.argb(250, 16, 25, 44), Color.argb(247, 28, 41, 66)),
-                30f,
-                Color.argb(90, 255, 255, 255),
+            setPadding(dp(20), dp(14), dp(20), dp(18))
+            // Same verdict-colored glass + glowing edge as the compact card (see VerdictTheme).
+            background = VerdictTheme.cardBackground(
+                accent = accent,
+                radiusPx = dp(26).toFloat(),
+                density = context.resources.displayMetrics.density,
             )
-            elevation = dp(22).toFloat()
+            elevation = dp(18).toFloat()
         }
 
         val dragHandle = View(context).apply {
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(4)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(14)
+                bottomMargin = dp(12)
             }
             background = roundedBackground(intArrayOf(Color.argb(120, 255, 255, 255)), 8f)
         }
@@ -79,17 +168,34 @@ class FullReportPopup(private val context: Context) {
         val scroll = ScrollView(context).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            // The default scrollbar is drawn on top of the text. Hide it and hint at more
+            // content with a soft fade at the top/bottom edge instead.
+            isVerticalScrollBarEnabled = false
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(20))
         }
+        root.scrollView = scroll
+
         val content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(18), 0, 0)
+            setPadding(0, dp(16), 0, 0)
         }
 
         content.addView(sectionLabel("CLAIM"))
+        val rawClaim = claim?.claimText ?: ""
+        val fullClaimText = if (rawClaim.isBlank() || rawClaim.contains("No explicit claim detected", ignoreCase = true) || rawClaim.contains("No claim", ignoreCase = true)) {
+            val sum = claim?.summary ?: ""
+            val claimMatch = Regex("""[Tt]he claim that (.+?) is (factually |true|false|misleading|incorrect|unsubstantiated|accurate|verified|untrue|bogus)""", RegexOption.IGNORE_CASE).find(sum)
+            claimMatch?.groupValues?.get(1)?.trim()?.replaceFirstChar { it.uppercase() }
+                ?: sum.takeIf { it.isNotBlank() }?.split(".")?.firstOrNull()?.trim()
+                ?: "Verified Claim"
+        } else {
+            rawClaim
+        }
         content.addView(
-            label(claim?.claimText ?: "No claim was returned.", 18f, true, Color.WHITE).apply {
+            label(fullClaimText, 17f, true, Color.WHITE).apply {
                 setLineSpacing(dp(2).toFloat(), 1f)
-                setPadding(0, dp(6), 0, dp(20))
+                setPadding(0, dp(5), 0, dp(16))
             },
         )
 
@@ -98,14 +204,15 @@ class FullReportPopup(private val context: Context) {
             (layoutParams as? LinearLayout.LayoutParams)?.topMargin = dp(6)
         })
         content.addView(View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(20))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(16))
         })
 
-        content.addView(sectionLabel("EXPLANATION"))
+        content.addView(sectionLabel("DETAILED EXPLANATION"))
+        val explanationText = claim?.detailedSummary ?: claim?.summary ?: "No explanation is available."
         content.addView(
-            label(claim?.summary ?: "No explanation is available.", 15f, false, Color.argb(224, 233, 239, 250)).apply {
+            label(explanationText, 14.5f, false, Color.argb(224, 233, 239, 250)).apply {
                 setLineSpacing(dp(4).toFloat(), 1f)
-                setPadding(0, dp(6), 0, dp(20))
+                setPadding(0, dp(5), 0, dp(16))
             },
         )
 
@@ -113,8 +220,8 @@ class FullReportPopup(private val context: Context) {
         content.addView(sectionLabel(if (sources.isEmpty()) "SOURCES" else "SOURCES (${sources.size})"))
         if (sources.isEmpty()) {
             content.addView(
-                label("No sources were returned for this verdict.", 14f, false, Color.argb(190, 210, 218, 235)).apply {
-                    setPadding(0, dp(6), 0, 0)
+                label("No sources were returned for this verdict.", 13.5f, false, Color.argb(190, 210, 218, 235)).apply {
+                    setPadding(0, dp(5), 0, 0)
                 },
             )
         } else {
@@ -128,51 +235,110 @@ class FullReportPopup(private val context: Context) {
         scroll.addView(content)
         root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        val close = TextView(context).apply {
+        val actions = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val shareReportBtn = TextView(context).apply {
+            text = "Share Report ↗"
+            textSize = 12f
+            isSingleLine = true
+            maxLines = 1
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            setTextColor(Color.rgb(129, 185, 248))
+            setPadding(dp(6), 0, dp(6), 0)
+            background = roundedBackground(
+                intArrayOf(Color.argb(50, 66, 133, 244)),
+                14f,
+                Color.argb(100, 100, 181, 246)
+            )
+            setOnClickListener {
+                val shareMessage = FactCheckShareHelper.formatShareMessage(
+                    claimText = fullClaimText,
+                    verdict = claim?.verdict ?: "INCONCLUSIVE",
+                    confidence = claim?.confidence,
+                    summary = explanationText,
+                    sources = claim?.sources ?: emptyList()
+                )
+                FactCheckShareHelper.shareFactCheck(context, shareMessage, fullClaimText)
+            }
+        }
+        val showLessBtn = TextView(context).apply {
+            text = "Show less"
+            textSize = 12.5f
+            isSingleLine = true
+            maxLines = 1
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            setTextColor(Color.argb(255, 20, 31, 52))
+            setPadding(dp(6), 0, dp(6), 0)
+            background = roundedBackground(intArrayOf(Color.argb(255, 230, 236, 255)), 14f)
+            setOnClickListener {
+                dismiss()
+                onShowLess()
+            }
+        }
+        val closeBtn = TextView(context).apply {
             text = "Close"
-            textSize = 14f
+            textSize = 12.5f
+            isSingleLine = true
+            maxLines = 1
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setPadding(dp(16), dp(13), dp(16), dp(13))
-            background = roundedBackground(intArrayOf(Color.argb(66, 255, 255, 255)), 16f)
+            setPadding(dp(6), 0, dp(6), 0)
+            background = roundedBackground(intArrayOf(Color.argb(55, 255, 255, 255)), 14f)
             setOnClickListener {
                 dismiss()
                 onClose()
             }
         }
-        root.addView(close, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(18)
+        val btnHeight = dp(42)
+        actions.addView(
+            shareReportBtn,
+            LinearLayout.LayoutParams(0, btnHeight, 1.25f).apply { marginEnd = dp(6) }
+        )
+        actions.addView(
+            showLessBtn,
+            LinearLayout.LayoutParams(0, btnHeight, 1.05f).apply { marginEnd = dp(6) }
+        )
+        actions.addView(
+            closeBtn,
+            LinearLayout.LayoutParams(0, btnHeight, 0.90f)
+        )
+        root.addView(actions, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(14)
         })
 
-        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
-        }
-        val metrics = DisplayMetrics().also {
-            @Suppress("DEPRECATION") windowManager.defaultDisplay.getRealMetrics(it)
-        }
-        // Roomier than the compact VerdictPopup, since this is meant to hold
-        // a full explanation and an unbounded source list -- but capped so
-        // it never exceeds the visible screen on smaller devices.
-        val width = minOf(dp(380), (metrics.widthPixels * 0.9f).roundToInt())
-        val height = minOf(dp(620), (metrics.heightPixels * 0.82f).roundToInt())
+        root.scaleX = 0.92f
+        root.scaleY = 0.92f
+        root.alpha = 0f
 
-        val params = WindowManager.LayoutParams(
-            width, height, overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            android.graphics.PixelFormat.TRANSLUCENT,
-        ).apply { gravity = Gravity.CENTER }
-
-        attachDragBehaviour(header, root, params)
         windowManager.addView(root, params)
         popupView = root
+
+        root.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .setDuration(220)
+            .setInterpolator(OvershootInterpolator(1.08f))
+            .start()
     }
 
     fun dismiss() {
-        popupView?.let { runCatching { windowManager.removeView(it) } }
+        val view = popupView ?: return
         popupView = null
+        view.animate()
+            .scaleX(0.92f)
+            .scaleY(0.92f)
+            .alpha(0f)
+            .setDuration(160)
+            .withEndAction {
+                runCatching { windowManager.removeView(view) }
+            }
+            .start()
     }
 
     fun isShowing(): Boolean = popupView != null
@@ -180,17 +346,13 @@ class FullReportPopup(private val context: Context) {
     private fun sourceRow(source: Source): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(14), dp(10), dp(14), dp(10))
-        background = roundedBackground(intArrayOf(Color.argb(28, 255, 255, 255)), 14f)
-        addView(label(source.name, 14f, true, Color.WHITE))
+        background = roundedBackground(intArrayOf(Color.argb(35, 255, 255, 255)), 14f)
+        addView(label(source.name, 13.5f, true, Color.WHITE))
         addView(
-            label(hostOf(source.url), 12f, false, Color.argb(190, 199, 218, 255)).apply {
+            label(hostOf(source.url), 11.5f, false, Color.argb(190, 199, 218, 255)).apply {
                 setPadding(0, dp(2), 0, 0)
             },
         )
-        // Opening a source is an explicit choice the user made by tapping it
-        // -- leaving the overlay context here is the correct interaction,
-        // not a violation of "never leave the host app" (that principle
-        // covers the verification flow itself, not a user-requested link).
         setOnClickListener {
             runCatching {
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse(source.url)).apply {
@@ -214,11 +376,6 @@ class FullReportPopup(private val context: Context) {
             clamped >= 45 -> Color.rgb(237, 178, 82)
             else -> Color.rgb(242, 99, 112)
         }
-        // A two-segment weighted row (filled : empty = clamped : 100-clamped)
-        // renders an exactly proportional bar regardless of the track's
-        // actual measured width -- no assumption about a fixed pixel width
-        // needed, unlike computing the fill's width against a guessed track
-        // size ahead of layout.
         val track = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             background = roundedBackground(intArrayOf(Color.argb(40, 255, 255, 255)), 6f)
@@ -229,51 +386,21 @@ class FullReportPopup(private val context: Context) {
         val emptySegment = View(context)
         val filledWeight = clamped.coerceAtLeast(1).toFloat()
         val emptyWeight = (100 - clamped).coerceAtLeast(1).toFloat()
-        track.addView(filledSegment, LinearLayout.LayoutParams(0, dp(10), filledWeight))
+        track.addView(filledSegment, LinearLayout.LayoutParams(0, dp(8), filledWeight))
         if (clamped < 100) {
-            track.addView(emptySegment, LinearLayout.LayoutParams(0, dp(10), emptyWeight))
+            track.addView(emptySegment, LinearLayout.LayoutParams(0, dp(8), emptyWeight))
         }
-        container.addView(track, LinearLayout.LayoutParams(0, dp(10), 1f).apply { marginEnd = dp(12) })
-        container.addView(label("$clamped%", 14f, true, Color.WHITE))
+        container.addView(track, LinearLayout.LayoutParams(0, dp(8), 1f).apply { marginEnd = dp(12) })
+        container.addView(label("$clamped%", 13.5f, true, Color.WHITE))
         return container
-    }
-
-    private fun attachDragBehaviour(handle: View, root: View, params: WindowManager.LayoutParams) {
-        var startX = 0
-        var startY = 0
-        var touchX = 0f
-        var touchY = 0f
-        handle.setOnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    startX = params.x
-                    startY = params.y
-                    touchX = event.rawX
-                    touchY = event.rawY
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    params.x = startX + (event.rawX - touchX).roundToInt()
-                    params.y = startY + (event.rawY - touchY).roundToInt()
-                    runCatching { windowManager.updateViewLayout(root, params) }
-                    true
-                }
-                else -> true
-            }
-        }
     }
 
     private fun verdictBadge(claim: ClaimVerdict?): TextView {
         val verdict = claim?.verdict?.uppercase() ?: "UNKNOWN"
-        val color = when (verdict) {
-            "TRUE" -> Color.rgb(77, 198, 147)
-            "FALSE" -> Color.rgb(242, 99, 112)
-            "MISLEADING" -> Color.rgb(237, 178, 82)
-            else -> Color.rgb(174, 186, 203)
-        }
-        return label(verdict, 11f, true, Color.WHITE).apply {
+        val color = VerdictTheme.accent(verdict)
+        return label(verdict, 11f, true, VerdictTheme.onAccent).apply {
             background = roundedBackground(intArrayOf(color), 14f)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
         }
     }
 
@@ -289,10 +416,6 @@ class FullReportPopup(private val context: Context) {
     }
 
     private fun roundedBackground(colors: IntArray, radius: Float, stroke: Int? = null): GradientDrawable {
-        // GradientDrawable's gradient-colors constructor always builds a real
-        // LinearGradient shader, which throws IllegalArgumentException
-        // ("needs >= 2 number of colors") if given a single-element array --
-        // use setColor() for the solid-color case instead.
         val drawable = if (colors.size == 1) {
             GradientDrawable().apply { setColor(colors[0]) }
         } else {

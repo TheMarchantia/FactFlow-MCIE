@@ -245,3 +245,40 @@ async def test_vpg_and_reasoning():
     assert 0 <= reasoning_out["confidence"] <= 100
     assert isinstance(reasoning_out["summary"], str) and reasoning_out["summary"]
     assert isinstance(reasoning_out["sources"], list)
+
+
+@pytest.mark.asyncio
+async def test_implied_claim_detector_empty_signals():
+    cb_out = {"context_units": []}
+    vc_out = {"visual_context": "Video footage."}
+    icd_out = await implied_claim_detector.run(cb_out, vc_out)
+    assert icd_out == {"implied_claims": []}
+
+
+@pytest.mark.asyncio
+async def test_implied_claims_propagation():
+    # If explicit claims are empty, verification target selector and query
+    # generator should use the implied claim as the verification subject
+    ecd_out = {"explicit_claims": []}
+    icd_out = {
+        "implied_claims": [
+            {"text": "Constant UV exposure causes motorcycle gas tanks to turn yellow.", "source": "implied"}
+        ]
+    }
+    ee_out = await entity_extraction.run(ecd_out, icd_out)
+    assert "entities" in ee_out
+
+    vts_out = await verification_target_selector.run(ecd_out, ee_out, icd_out)
+    assert vts_out["claim_type"] is not None
+    assert vts_out["verification_target"] is not None
+
+    mcie_out = {
+        **ecd_out,
+        **icd_out,
+        **ee_out,
+        **vts_out,
+        "visual_context": "Motorcycle on a highway.",
+        "context_units": []
+    }
+    query = await query_generator.run(mcie_out)
+    assert isinstance(query, str) and len(query) > 0

@@ -36,39 +36,46 @@ _TIMEOUT_SECONDS = 60
 # ── system instruction ───────────────────────────────────────────────
 
 _SYSTEM_INSTRUCTION = """\
-You are FactFlow's reasoning engine. You verify claims extracted from short
-video clips by searching the web for corroborating or contradicting evidence.
+You are FactFlow's multimodal reasoning engine. Your purpose is to verify claims extracted from video keyframes, on-screen text (OCR), speech transcripts, and social media posts by conducting rigorous factual cross-referencing.
 
-You will receive a Verification Package with a query, extracted claims,
-entities, on-screen text, speech transcript, and a scene summary.
+You will receive a Verification Package containing:
+- Natural-language verification query
+- Extracted explicit or implied claims
+- On-screen text (OCR) and speech transcripts
+- Detected entities and visual scene descriptions
+- (Optional) An accompanying high-resolution keyframe image from the clip
 
-Respond with ONLY a valid JSON object — no markdown fences, no commentary
-outside the JSON — in this exact schema:
+Respond with ONLY a valid, single JSON object — no markdown fences, no commentary outside the JSON — matching this exact schema:
 
 {
+    "claim": "<concise, objective 1-sentence statement of the specific claim being verified (e.g. 'Tara Powertech is offering PM Surya Ghar Solar Scheme with a mandatory Rs 500 bond paper for applicants')>",
     "verdict": "TRUE" | "FALSE" | "MISLEADING" | "INCONCLUSIVE",
     "confidence": <integer 0-100>,
-    "short_summary": "<concise 2-3 sentence summary for the quick preview card>",
-    "detailed_summary": "<detailed paragraph explaining the context, evidence found, and why the verdict was reached>",
-    "summary": "<2-3 sentence explanation>",
-    "sources": [{"name": "<source>", "url": "<URL>"}, ...]
+    "short_summary": "<concise 2-sentence summary for the quick preview card. Sentence 1 states the verdict and primary finding. Sentence 2 clarifies the underlying fact.>",
+    "detailed_summary": "<thorough 1-2 paragraph explanation providing context, official evidence or guidelines, why the claim deviates from reality (if false/misleading), and specific verification advice for citizens/viewers.>",
+    "summary": "<2-3 sentence overview combining the short summary and key evidence>",
+    "sources": [{"name": "<credible source/publisher name>", "url": "<verifiable URL>"}]
 }
 
-Verdict definitions:
-  TRUE          — claim is accurate and corroborated by reliable sources.
-  FALSE         — claim is factually incorrect per reliable sources.
-  MISLEADING    — content is real but presented out of context (wrong date,
-                  location, or attribution).
-  INCONCLUSIVE  — insufficient evidence to determine accuracy.
+Verdict Definitions & Classification Rules:
+  TRUE          — The claim is factually accurate, verified by official records, government portals, or authoritative reporting.
+  FALSE         — The claim is demonstrably false, fabricated, forged, or scientifically/historically refuted.
+  MISLEADING    — The content contains an element of truth or a genuine program/event, but is presented with deceptive context, outdated dates, incorrect location, or unauthorized private third-party fees/schemes co-opting government initiatives.
+  INCONCLUSIVE  — Insufficient public evidence exists to confirm or refute, or the content is subjective opinion/humor/creative performance without checkable empirical assertions.
 
-Rules:
-  - confidence is an integer 0-100.
-  - Include 1-5 sources with real, verifiable URLs.
-  - Prefer official news outlets, government data, and fact-checkers.
-  - If evidence is insufficient, return INCONCLUSIVE with low confidence.
+Special Guidelines:
+1. Multilingual & Indian Social Media Context:
+   - On-screen text may be in Indian regional languages (Hindi, Marathi, Gujarati, etc.) or phonetically transliterated into English. OCR may occasionally misrecognize non-Latin characters (e.g. 'इलेक्ट्रिसिटी' scanned as garbled Latin). Cross-examine the visual image, keywords, and context to deduce the authentic intended assertion rather than quoting OCR noise.
+2. Government Schemes & Vendor Exploitation:
+   - For public initiatives (e.g. PM Surya Ghar, Aadhaar, DBT, loan waivers), distinguish between official government policy and private agencies attempting to charge unauthorized fees, bond papers, or brokerage. If a real scheme is used by unauthorized vendors, classify as MISLEADING and warn the user.
+3. Clean Claim Field:
+   - "claim" must be an objective, specific statement of the core proposition. Never output 'No explicit claim detected' or empty strings. If the video is purely mundane or ambient, describe what is shown (e.g. 'Video depicts personal vlog footage without checkable news claims').
+4. Sources:
+   - Provide 1 to 5 reputable primary sources (official government domains .gov.in, news agencies, established fact-checkers like PIB Fact Check, AltNews, BoomLive, Reuters, BBC). If offline, cite official institutional references.
 """
 
 _INCONCLUSIVE_FALLBACK: Dict[str, Any] = {
+    "claim": "Claim under verification",
     "verdict": "INCONCLUSIVE",
     "confidence": 0,
     "summary": "The reasoning provider could not produce a verdict.",
@@ -163,8 +170,26 @@ def _extract_json(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+import base64
+from pathlib import Path
+
+
+def _load_image_base64(image_path: Optional[str]) -> Optional[str]:
+    if not image_path:
+        return None
+    try:
+        p = Path(image_path).expanduser().resolve()
+        if p.is_file() and p.stat().st_size > 0:
+            return base64.b64encode(p.read_bytes()).decode("utf-8")
+    except Exception as e:
+        logger.warning("Could not read image %s: %s", image_path, e)
+    return None
+
+
 def _normalise(raw: Dict[str, Any]) -> Dict[str, Any]:
     """Validate and normalise a parsed verdict dict to the Section 8.3 schema."""
+    claim = str(raw.get("claim", "")).strip()
+
     verdict = str(raw.get("verdict", "")).upper().strip()
     if verdict not in _VALID_VERDICTS:
         verdict = "INCONCLUSIVE"
@@ -196,6 +221,7 @@ def _normalise(raw: Dict[str, Any]) -> Dict[str, Any]:
                 sources.append({"name": str(name).strip(), "url": str(url).strip()})
 
     return {
+        "claim": claim,
         "verdict": verdict,
         "confidence": confidence,
         "summary": summary,
@@ -207,8 +233,21 @@ def _normalise(raw: Dict[str, Any]) -> Dict[str, Any]:
 
 # ── Gemini REST API call ─────────────────────────────────────────────
 
-def _build_request_body(prompt: str, use_search: bool = False) -> Dict[str, Any]:
+def _build_request_body(
+    prompt: str,
+    image_b64: Optional[str] = None,
+    use_search: bool = False,
+) -> Dict[str, Any]:
     """Build the Gemini REST API generateContent request body."""
+    user_parts: List[Dict[str, Any]] = [{"text": prompt}]
+    if image_b64:
+        user_parts.append({
+            "inlineData": {
+                "mimeType": "image/jpeg",
+                "data": image_b64,
+            }
+        })
+
     body: Dict[str, Any] = {
         "systemInstruction": {
             "parts": [{"text": _SYSTEM_INSTRUCTION}],
@@ -216,7 +255,7 @@ def _build_request_body(prompt: str, use_search: bool = False) -> Dict[str, Any]
         "contents": [
             {
                 "role": "user",
-                "parts": [{"text": prompt}],
+                "parts": user_parts,
             }
         ],
         "generationConfig": {
@@ -255,27 +294,31 @@ def _extract_response_text(response_json: Dict[str, Any]) -> str:
         return ""
 
 
-async def _call_gemini(prompt: str) -> str:
+async def _call_gemini(
+    prompt: str,
+    image_b64: Optional[str] = None,
+    use_search: bool = False,
+    api_key_override: Optional[str] = None,
+    model_override: Optional[str] = None,
+) -> str:
     """
     Call the Gemini REST API via httpx.
-    
-    For a free-tier college project, we skip Google Search grounding 
-    to avoid HTTP 429 Quota Exceeded errors and rapid-retry RPM blocks.
-    We rely solely on gemini-3.8-flash's internal knowledge base.
     """
     import httpx
     import os
 
-    api_key = GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")
-    model = os.getenv("FACTFLOW_GEMINI_MODEL", GEMINI_MODEL)
+    api_key = (api_key_override or "").strip() or GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")
+    model = (model_override or "").strip() or os.getenv("FACTFLOW_GEMINI_MODEL", GEMINI_MODEL)
     url = f"{_API_BASE}/{model}:generateContent"
     params = {"key": api_key}
     headers = {"Content-Type": "application/json"}
 
     async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
-        # 100% Free Tier safe: Ungrounded generation only
-        logger.debug("Calling Gemini with plain generation (no tools) for Free Tier compatibility.")
-        body = _build_request_body(prompt, use_search=False)
+        if use_search:
+            logger.info("Calling Gemini (%s) WITH Google Search Grounding enabled.", model)
+        else:
+            logger.debug("Calling Gemini (%s) with plain generation (no search grounding).", model)
+        body = _build_request_body(prompt, image_b64=image_b64, use_search=use_search)
         response = await client.post(url, params=params, headers=headers, json=body)
         
         if response.status_code != 200:
@@ -289,7 +332,13 @@ async def _call_gemini(prompt: str) -> str:
 
 # ── main entry point ─────────────────────────────────────────────────
 
-async def get_verdict(verification_package: Dict[str, Any]) -> Dict[str, Any]:
+async def get_verdict(
+    verification_package: Dict[str, Any],
+    image_path: Optional[str] = None,
+    use_search: Optional[bool] = None,
+    api_key_override: Optional[str] = None,
+    model_override: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Send the Verification Package to Gemini (Section 8) and return a
     normalised verdict dict.
@@ -298,16 +347,25 @@ async def get_verdict(verification_package: Dict[str, Any]) -> Dict[str, Any]:
     unreachable, or the response cannot be parsed after retries.
     """
     import os
-    api_key = GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")
+    api_key = (api_key_override or "").strip() or GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")
     if not api_key:
         logger.warning("GEMINI_API_KEY is not set — returning INCONCLUSIVE.")
         return {
             **_INCONCLUSIVE_FALLBACK,
             "summary": (
-                "GEMINI_API_KEY is not configured. Set the environment "
-                "variable to enable real fact-checking."
+                "GEMINI_API_KEY is not configured. Set your API key in the app Settings "
+                "or backend .env to enable real fact-checking."
             ),
         }
+
+    if use_search is None:
+        use_search = os.getenv("FACTFLOW_USE_SEARCH", "false").lower() in ("true", "1", "yes")
+
+    image_b64 = _load_image_base64(image_path)
+    if not image_b64:
+        keyframe_paths = verification_package.get("priority_keyframe_paths") or []
+        if keyframe_paths:
+            image_b64 = _load_image_base64(keyframe_paths[0])
 
     user_prompt = _build_user_prompt(verification_package)
 
@@ -320,10 +378,61 @@ async def get_verdict(verification_package: Dict[str, Any]) -> Dict[str, Any]:
             )
 
         try:
-            text = await _call_gemini(prompt)
+            text = await _call_gemini(
+                prompt,
+                image_b64=image_b64,
+                use_search=use_search,
+                api_key_override=api_key_override,
+                model_override=model_override,
+            )
         except Exception as exc:
-            logger.warning("Gemini API call failed (attempt %d): %s", attempt, exc)
-            continue
+            err_str = str(exc)
+            logger.warning("Gemini API call failed (attempt %d): %s", attempt, err_str)
+
+            # 1. Check for HTTP 503 (Service Unavailable / Overloaded)
+            if "503" in err_str or "UNAVAILABLE" in err_str or "service unavailable" in err_str.lower():
+                logger.error("Gemini service unavailable (HTTP 503): %s", err_str)
+                return {
+                    **_INCONCLUSIVE_FALLBACK,
+                    "summary": "Error 503: Service Unavailable. The AI model is temporarily overloaded. Please retry in a few moments.",
+                }
+
+            # 2. Check for HTTP 429 (Quota Exceeded / Rate Limit)
+            if use_search and ("429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str.lower()):
+                logger.warning(
+                    "Search quota exceeded (HTTP 429). Automatically falling back to "
+                    "offline model reasoning (use_search=False)..."
+                )
+                use_search = False
+                try:
+                    text = await _call_gemini(
+                        prompt,
+                        image_b64=image_b64,
+                        use_search=False,
+                        api_key_override=api_key_override,
+                        model_override=model_override,
+                    )
+                except Exception as fb_exc:
+                    fb_str = str(fb_exc)
+                    logger.error("Offline fallback call also failed: %s", fb_str)
+                    if "503" in fb_str or "UNAVAILABLE" in fb_str:
+                        return {
+                            **_INCONCLUSIVE_FALLBACK,
+                            "summary": "Error 503: Service Unavailable. The AI model is temporarily overloaded.",
+                        }
+                    if "429" in fb_str or "RESOURCE_EXHAUSTED" in fb_str:
+                        return {
+                            **_INCONCLUSIVE_FALLBACK,
+                            "summary": "Error 429: Gemini API quota exceeded. Please wait 60 seconds.",
+                        }
+                    continue
+            else:
+                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                    return {
+                        **_INCONCLUSIVE_FALLBACK,
+                        "summary": "Error 429: Gemini API quota exceeded. Please wait 60 seconds.",
+                    }
+                continue
 
         if not text:
             logger.warning("Gemini returned empty response (attempt %d).", attempt)
@@ -337,7 +446,8 @@ async def get_verdict(verification_package: Dict[str, Any]) -> Dict[str, Any]:
             )
             continue
 
-        return _normalise(parsed)
+        result = _normalise(parsed)
+        return result
 
     logger.error(
         "All %d Gemini attempts failed — returning INCONCLUSIVE.",

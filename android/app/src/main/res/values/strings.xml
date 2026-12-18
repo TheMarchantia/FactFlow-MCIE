@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">FactFlow</string>
+    <string name="accessibility_service_description">FactFlow captures 2-second keyframes silently when you tap the verification bubble, eliminating battery drain and screen recording indicators.</string>
 </resources>

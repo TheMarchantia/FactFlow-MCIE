@@ -60,17 +60,19 @@ async def _describe_single_frame(
     frame_path: str,
     frame_id: str,
     client: Any,
+    api_key_override: Optional[str] = None,
+    model_override: Optional[str] = None,
 ) -> Optional[Dict[str, str]]:
     """Send a single keyframe to Gemini Vision and return its description."""
     b64_data = _load_and_encode_image(frame_path)
     if not b64_data:
         return None
 
-    api_key = GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")
+    api_key = (api_key_override or "").strip() or GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")
     if not api_key:
         return None
 
-    model = os.getenv("FACTFLOW_VISION_MODEL", os.getenv("FACTFLOW_GEMINI_MODEL", VISION_MODEL))
+    model = (model_override or "").strip() or os.getenv("FACTFLOW_VISION_MODEL", os.getenv("FACTFLOW_GEMINI_MODEL", VISION_MODEL))
     url = f"{_API_BASE}/{model}:generateContent"
     params = {"key": api_key}
     headers = {"Content-Type": "application/json"}
@@ -149,6 +151,8 @@ def _select_representative_keyframes(
 async def run(
     cb_out: Dict[str, Any],
     preproc_out: Optional[Dict[str, Any]] = None,
+    api_key_override: Optional[str] = None,
+    model_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Visual Context Understanding (Section 6.4).
@@ -175,7 +179,7 @@ async def run(
 
     representative_frames = _select_representative_keyframes(candidate_keyframes)
 
-    api_key = GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")
+    api_key = (api_key_override or "").strip() or GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")
 
     # If no keyframes or API key is missing, return a graceful neutral description
     if not representative_frames or not api_key:
@@ -206,6 +210,8 @@ async def run(
                 frame_path=kf["path"],
                 frame_id=kf["frame_id"],
                 client=client,
+                api_key_override=api_key_override,
+                model_override=model_override,
             )
             if desc and desc.get("description"):
                 visual_descriptions.append(desc)

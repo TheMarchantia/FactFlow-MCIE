@@ -19,7 +19,8 @@ data class ClipUploadResponse(
 data class ClipStatusResponse(
     @SerialName("clip_id") val clipId: String,
     val status: String,
-    val stage: String? = null
+    val stage: String? = null,
+    @SerialName("error_message") val errorMessage: String? = null
 )
 
 @Serializable
@@ -34,7 +35,9 @@ data class ClaimVerdict(
     val verdict: String,
     val confidence: Int,
     val summary: String,
-    val sources: List<Source>
+    @SerialName("short_summary") val shortSummary: String? = null,
+    @SerialName("detailed_summary") val detailedSummary: String? = null,
+    val sources: List<Source> = emptyList()
 )
 
 @Serializable
@@ -47,5 +50,19 @@ data class HistoryResponse(val total: Int, val results: List<HistoryItem>)
 data class HistoryItem(
     @SerialName("clip_id") val clipId: String,
     val verdict: String,
-    @SerialName("generated_at") val generatedAt: String
+    @SerialName("generated_at") val generatedAt: String,
+    @SerialName("claim_text") val claimText: String? = null,
+    val confidence: Int? = null,
+    val summary: String? = null,
+    @SerialName("short_summary") val shortSummary: String? = null,
+    @SerialName("detailed_summary") val detailedSummary: String? = null,
+    val sources: List<Source> = emptyList()
+)
+
+@Serializable
+data class StatsResponse(
+    @SerialName("total_clips") val totalClips: Int = 0,
+    @SerialName("completed_clips") val completedClips: Int = 0,
+    @SerialName("failed_clips") val failedClips: Int = 0,
+    val verdicts: Map<String, Int> = emptyMap()
 )

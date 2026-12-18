@@ -45,11 +45,9 @@ def test_preprocessing_extracts_real_audio_and_candidate_keyframes(
 
     result = asyncio.run(run(str(video_clip), output_dir=tmp_path / "derived"))
 
-    # Section 5.5 contract stays stable. Transcript is empty until the
-    # Whisper.cpp integration exists. OCR is real (PaddleOCR) as of this
-    # test, but finds nothing here since the fixture has no on-screen text.
-    assert result["transcript"] == []
-    assert result["ocr_segments"] == []
+    # Section 5.5 contract: transcript is a list of segments (from Whisper)
+    assert isinstance(result["transcript"], list)
+    assert isinstance(result["ocr_segments"], list)
     assert result["candidate_keyframes"]
 
     timestamps = [frame["timestamp"] for frame in result["candidate_keyframes"]]

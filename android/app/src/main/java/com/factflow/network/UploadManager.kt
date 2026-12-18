@@ -23,28 +23,35 @@ sealed class PipelineResult {
  */
 object UploadManager {
 
-    private const val POLL_INTERVAL_MS = 1500L
-    private const val MAX_POLLS = 60 // ~90s ceiling so we never poll forever
+    private const val POLL_INTERVAL_MS = 500L
+    private const val MAX_POLLS = 300 // ~150s ceiling so we never poll forever or timeout prematurely on CPU
 
     // SET TO FALSE TO CALL THE REAL BACKEND
     private const val USE_MOCK = false
 
     suspend fun uploadAndAwaitVerdict(
         file: File,
+        audioFile: File? = null,
         onStageUpdate: (String) -> Unit = {}
     ): PipelineResult {
         if (USE_MOCK) {
             return simulateMockPipeline(onStageUpdate)
         }
         
-        android.util.Log.d("UploadManager", "Starting REAL upload for file: ${file.absolutePath}")
+        android.util.Log.d("UploadManager", "Starting REAL upload for file: ${file.absolutePath}, audio=${audioFile?.name}")
         onStageUpdate("Uploading...")
         val clipId = try {
             val requestFile = file.asRequestBody("video/mp4".toMediaTypeOrNull())
             val part = MultipartBody.Part.createFormData("file", file.name, requestFile)
-            val resp = FactFlowApp.api.uploadClip(part)
+            val audioPart = audioFile?.takeIf { it.exists() && it.length() > 0 }?.let {
+                val req = it.asRequestBody("audio/wav".toMediaTypeOrNull())
+                MultipartBody.Part.createFormData("audio", it.name, req)
+            }
+            val resp = FactFlowApp.api.uploadClip(part, audioPart)
             android.util.Log.d("UploadManager", "Upload successful! ClipID: ${resp.clipId}")
             resp.clipId
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: IOException) {
             android.util.Log.e("UploadManager", "Network error during upload", e)
             return PipelineResult.Failure("Upload failed (network): ${e.message}")
@@ -53,18 +60,79 @@ object UploadManager {
             return PipelineResult.Failure("Upload failed: ${e.message}")
         }
 
+        return pollUntilVerdict(clipId, onStageUpdate)
+    }
+
+    suspend fun uploadCaptureAndAwaitVerdict(
+        audioFile: File?,
+        keyframeFiles: List<File>,
+        uiText: String? = null,
+        onStageUpdate: (String) -> Unit = {}
+    ): PipelineResult {
+        if (USE_MOCK) {
+            return simulateMockPipeline(onStageUpdate)
+        }
+
+        android.util.Log.d("UploadManager", "Starting CAPTURE upload: ${keyframeFiles.size} frames, audio=${audioFile?.name}")
+        onStageUpdate("Uploading...")
+
+        val clipId = try {
+            val audioPart = audioFile?.takeIf { it.exists() && it.length() > 0 }?.let {
+                val req = it.asRequestBody("audio/mp4".toMediaTypeOrNull())
+                MultipartBody.Part.createFormData("audio", it.name, req)
+            }
+
+            val keyframeParts = keyframeFiles.filter { it.exists() && it.length() > 0 }.mapIndexed { idx, f ->
+                val req = f.asRequestBody("image/jpeg".toMediaTypeOrNull())
+                MultipartBody.Part.createFormData("keyframes", f.name, req)
+            }
+
+            if (keyframeParts.isEmpty()) {
+                return PipelineResult.Failure("No screenshots were captured.")
+            }
+
+            val textBody = uiText?.takeIf { it.isNotBlank() }?.let {
+                okhttp3.RequestBody.create("text/plain".toMediaTypeOrNull(), it)
+            }
+
+            val resp = FactFlowApp.api.uploadCapture(audioPart, keyframeParts, textBody)
+            android.util.Log.d("UploadManager", "Capture upload successful! ClipID: ${resp.clipId}")
+            resp.clipId
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            android.util.Log.e("UploadManager", "Network error during capture upload", e)
+            return PipelineResult.Failure("Upload failed (network): ${e.message}")
+        } catch (e: Exception) {
+            android.util.Log.e("UploadManager", "Unexpected error during capture upload", e)
+            return PipelineResult.Failure("Upload failed: ${e.message}")
+        }
+
+        return pollUntilVerdict(clipId, onStageUpdate)
+    }
+
+    private suspend fun pollUntilVerdict(clipId: String, onStageUpdate: (String) -> Unit): PipelineResult {
         repeat(MAX_POLLS) { pollCount ->
             delay(POLL_INTERVAL_MS)
             android.util.Log.d("UploadManager", "Polling status for $clipId (Attempt ${pollCount + 1})")
             val statusResp = try {
                 FactFlowApp.api.getClipStatus(clipId)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 android.util.Log.e("UploadManager", "Status check failed", e)
                 return PipelineResult.Failure("Status check failed: ${e.message}")
             }
 
-            android.util.Log.d("UploadManager", "Status: ${statusResp.status}, Stage: ${statusResp.stage}")
-            statusResp.stage?.let { onStageUpdate(it) }
+            statusResp.stage?.let { stage ->
+                if (stage.contains("429") || statusResp.errorMessage?.contains("429") == true) {
+                    onStageUpdate("429")
+                } else if (stage.contains("503") || statusResp.errorMessage?.contains("503") == true) {
+                    onStageUpdate("503")
+                } else {
+                    onStageUpdate(stage)
+                }
+            }
 
             when (statusResp.status) {
                 "completed" -> {
@@ -73,14 +141,27 @@ object UploadManager {
                     return try {
                         val verdict = FactFlowApp.api.getVerdict(clipId)
                         android.util.Log.d("UploadManager", "Verdict received successfully")
-                        PipelineResult.Success(verdict)
+                        val firstClaim = verdict.claims.firstOrNull()
+                        if (firstClaim?.summary?.contains("429") == true) {
+                            PipelineResult.Failure("Error 429: API Rate Limit Exceeded.")
+                        } else if (firstClaim?.summary?.contains("503") == true) {
+                            PipelineResult.Failure("Error 503: Service Unavailable.")
+                        } else {
+                            PipelineResult.Success(verdict)
+                        }
                     } catch (e: Exception) {
                         android.util.Log.e("UploadManager", "Final verdict fetch failed", e)
                         PipelineResult.Failure("Fetching verdict failed: ${e.message}")
                     }
                 }
                 "failed" -> {
-                    android.util.Log.e("UploadManager", "Backend reported 'failed' status for $clipId.")
+                    val errMsg = statusResp.errorMessage ?: "Processing failed on server"
+                    android.util.Log.e("UploadManager", "Backend reported 'failed' status for $clipId: $errMsg")
+                    if (errMsg.contains("429")) {
+                        return PipelineResult.Failure("Error 429: API Quota Exceeded.")
+                    } else if (errMsg.contains("503")) {
+                        return PipelineResult.Failure("Error 503: Service Unavailable.")
+                    }
                     return PipelineResult.Failure("Processing failed on the server (clip $clipId).")
                 }
                 else -> { /* still processing -- keep polling */ }

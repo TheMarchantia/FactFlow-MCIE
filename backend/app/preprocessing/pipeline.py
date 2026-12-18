@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import shutil
@@ -12,6 +13,8 @@ from typing import Any, Dict, Iterable
 from app.config import DERIVED_DIR
 from app.preprocessing import ocr as ocr_pipeline
 from app.preprocessing import whisper as whisper_pipeline
+
+logger = logging.getLogger(__name__)
 
 
 class PreprocessingError(RuntimeError):
@@ -186,6 +189,7 @@ async def run(
     clip_path: str,
     output_dir: Path | None = None,
     audio_path_override: str | None = None,
+    on_stage: Any | None = None,
 ) -> Dict[str, Any]:
     """
     Build the FactFlow preprocessing contract.
@@ -244,6 +248,11 @@ async def run(
     # ---------------------------------------------------------
     # Section 5.2: Audio extraction + Whisper.cpp transcription
     # ---------------------------------------------------------
+    if on_stage:
+        try:
+            await on_stage("speech")
+        except Exception:
+            pass
 
     audio_path: Path | None = None
     transcript: list[dict[str, Any]] = []
@@ -301,6 +310,11 @@ async def run(
     # ---------------------------------------------------------
     # Section 5.4: Temporary candidate keyframe extraction
     # ---------------------------------------------------------
+    if on_stage:
+        try:
+            await on_stage("ocr")
+        except Exception:
+            pass
 
     candidate_keyframes = []
 
@@ -350,6 +364,13 @@ async def run(
         ocr_segments = await ocr_pipeline.run(
             candidate_keyframes
         )
+        try:
+            (artifact_dir / "ocr_segments.json").write_text(
+                json.dumps(ocr_segments, ensure_ascii=False, indent=2),
+                encoding="utf-8"
+            )
+        except Exception as ocr_save_err:
+            logger.warning("Could not persist ocr_segments.json: %s", ocr_save_err)
 
     except ocr_pipeline.OcrError as exc:
 
@@ -388,6 +409,7 @@ async def run_capture(
     artifact_dir: Path,
     native_ui_text: str | None = None,
     keyframe_interval_sec: float = 2.0,
+    on_stage: Any | None = None,
 ) -> dict[str, Any]:
     """
     Direct ingestion pipeline for the lightweight 2-second keyframe burst +
@@ -397,6 +419,11 @@ async def run_capture(
     ffmpeg = _require_binary(FFMPEG_BIN)
 
     # 1. Process Audio with Whisper.cpp
+    if on_stage:
+        try:
+            await on_stage("speech")
+        except Exception:
+            pass
     audio_path: Path | None = None
     transcript: list[dict[str, Any]] = []
     audio_duration_sec = 0.0
@@ -450,6 +477,11 @@ async def run_capture(
             )
 
     # 2. Stage Candidate Keyframes (2.0-second interval)
+    if on_stage:
+        try:
+            await on_stage("ocr")
+        except Exception:
+            pass
     candidate_keyframes = []
     for index, src_path in enumerate(keyframe_sources, start=1):
         target_path = artifact_dir / f"keyframe_{index:02d}.jpg"
@@ -468,6 +500,13 @@ async def run_capture(
     # 3. PaddleOCR on keyframe images
     try:
         ocr_segments = await ocr_pipeline.run(candidate_keyframes)
+        try:
+            (artifact_dir / "ocr_segments.json").write_text(
+                json.dumps(ocr_segments, ensure_ascii=False, indent=2),
+                encoding="utf-8"
+            )
+        except Exception as ocr_save_err:
+            logger.warning("Could not persist ocr_segments.json: %s", ocr_save_err)
     except ocr_pipeline.OcrError as exc:
         raise PreprocessingError(str(exc)) from exc
 

@@ -2,10 +2,12 @@
 backend/venv/
 backend/__pycache__/
 backend/**/__pycache__/
-backend/*.pyc
+**/__pycache__/
+*.pyc
 backend/.pytest_cache/
+.pytest_cache/
 backend/factflow.db
-backend/factflow.db-journal
+backend/factflow.db*
 
 # Runtime data produced by using the app locally -- test clips, extracted
 # audio/keyframes/OCR artifacts. Not source, and gets large fast (100MB+).
@@ -14,9 +16,13 @@ backend/derived/
 
 # Local env files if anyone creates one instead of using `set`/system env vars
 backend/.env
+.env
 
 # --- Android ---
 android/local.properties
+android/keystore.properties
+android/**/*.jks
+android/**/*.keystore
 android/.gradle/
 android/.idea/
 android/app/build/
@@ -31,3 +37,4 @@ android/.kotlin/
 .DS_Store
 Thumbs.db
 *.swp
+*.backup_*

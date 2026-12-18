@@ -117,7 +117,19 @@ def _evaluate_candidate_text(text: str) -> Optional[Dict[str, Any]]:
     elif event_pattern:
         confidence = 0.6
     else:
-        return None
+        # Check for factual assertions, superlatives, or copula claims (e.g. "X is the tallest person in the world")
+        words = text_clean.split()
+        lowered_words = {w.lower().strip(".,!?:;\"'") for w in words}
+        has_assertion_verb = bool(lowered_words & {
+            "is", "was", "are", "were", "has", "have", "had", "will", "announced",
+            "invented", "discovered", "created", "won", "elected", "banned", "killed",
+            "tallest", "richest", "fastest", "first", "biggest", "oldest", "largest",
+            "cure", "cured", "causes", "caused", "proven", "fake", "real"
+        })
+        if has_assertion_verb and 3 <= len(words) <= 35:
+            confidence = 0.65
+        else:
+            return None
 
     return {
         "text": text_clean,

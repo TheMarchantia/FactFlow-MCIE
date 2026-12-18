@@ -1,3 +1,7 @@
 <resources>
-    <style name="Theme.FactFlow" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.FactFlow" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#070B16</item>
+        <item name="android:statusBarColor">#070B16</item>
+        <item name="android:navigationBarColor">#070B16</item>
+    </style>
 </resources>

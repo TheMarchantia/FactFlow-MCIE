@@ -8,4 +8,5 @@
     <color name="verdict_inconclusive">#FFFFFF</color>
     <color name="grey">#9E9E9E</color>
     <color name="red">#FF0000</color>
+    <color name="ic_launcher_background">#000000</color>
 </resources>

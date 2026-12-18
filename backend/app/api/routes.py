@@ -1,7 +1,8 @@
 from __future__ import annotations
+from datetime import timezone
 import logging
 from pathlib import Path
-from fastapi import APIRouter, UploadFile, File, Form, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, UploadFile, File, Form, Header, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -44,7 +45,42 @@ def _safe_filename(filename: str | None) -> str:
     return candidate if candidate not in {"", ".", ".."} else "clip.mp4"
 
 
-async def _execute_verification(db: AsyncSession, clip: Clip, preproc_out: dict, clip_id: str):
+def _clean_claim_text(claim_text: str | None, summary: str | None) -> str:
+    raw = (claim_text or "").strip()
+    if not raw or "no explicit claim detected" in raw.lower() or raw.lower() == "no claim detected":
+        if summary:
+            m = re.search(
+                r"[Tt]he claim that (.+?) is (factually |true|false|misleading|incorrect|unsubstantiated|accurate|verified|untrue|bogus)",
+                summary,
+                re.IGNORECASE,
+            )
+            if m:
+                extracted = m.group(1).strip()
+                return extracted[0].upper() + extracted[1:]
+            m2 = re.search(
+                r"[Cc]laims that (.+?) are (factually |true|false|misleading|incorrect|unsubstantiated|accurate)",
+                summary,
+                re.IGNORECASE,
+            )
+            if m2:
+                extracted = m2.group(1).strip()
+                return extracted[0].upper() + extracted[1:]
+            first_sentence = summary.split(".")[0].strip()
+            if first_sentence and 10 <= len(first_sentence) <= 120:
+                return first_sentence
+        return "Claim under verification"
+    return raw
+
+
+async def _execute_verification(
+    db: AsyncSession,
+    clip: Clip,
+    preproc_out: dict,
+    clip_id: str,
+    use_search: bool | None = None,
+    api_key_override: str | None = None,
+    model_override: str | None = None,
+):
     """Common MCIE -> VPG -> Reasoning -> Verdict execution."""
     clip.duration_sec = preproc_out["artifacts"]["duration_sec"]
     await db.commit()
@@ -60,9 +96,28 @@ async def _execute_verification(db: AsyncSession, clip: Clip, preproc_out: dict,
     await db.commit()
     ta_out = await timeline_alignment.run(preproc_out)
     cb_out = await context_builder.run(ta_out)
-    vc_out = await visual_context.run(cb_out, preproc_out)
+    vc_out = await visual_context.run(
+        cb_out,
+        preproc_out,
+        api_key_override=api_key_override,
+        model_override=model_override,
+    )
     ecd_out = await explicit_claim_detector.run(cb_out, vc_out)
-    icd_out = await implied_claim_detector.run(cb_out, vc_out)
+
+    # Avoid redundant LLM quota consumption if an explicit claim was already confidently detected
+    has_strong_explicit = bool(ecd_out.get("explicit_claims")) and any(
+        c.get("confidence", 0) >= 0.7 for c in ecd_out.get("explicit_claims", [])
+    )
+    if has_strong_explicit:
+        icd_out = {"implied_claims": []}
+    else:
+        icd_out = await implied_claim_detector.run(
+            cb_out,
+            vc_out,
+            api_key_override=api_key_override,
+            model_override=model_override,
+        )
+
     cr_out = await claim_ranker.run(ecd_out, icd_out)
     primary_claim = cr_out.get("primary_claim")
     ee_out = await entity_extraction.run(ecd_out, icd_out, primary_claim=primary_claim)
@@ -117,16 +172,61 @@ async def _execute_verification(db: AsyncSession, clip: Clip, preproc_out: dict,
     db.add(new_package)
     await db.commit()
 
+    # Find representative keyframe image for multimodal visual inspection
+    primary_image_path: str | None = None
+    candidate_kfs = preproc_out.get("candidate_keyframes") or []
+    if candidate_kfs:
+        priority_ids = ks_out.get("priority_keyframes") or []
+        for kf in candidate_kfs:
+            if kf.get("frame_id") in priority_ids and kf.get("path"):
+                primary_image_path = kf["path"]
+                break
+        if not primary_image_path and candidate_kfs[0].get("path"):
+            primary_image_path = candidate_kfs[0]["path"]
+
     # Stage: Reasoning
     clip.stage = "reasoning"
     await db.commit()
-    reasoning_out = await gemini_client.get_verdict(vpg_out)
+    reasoning_out = await gemini_client.get_verdict(
+        vpg_out,
+        image_path=primary_image_path,
+        use_search=use_search,
+        api_key_override=api_key_override,
+        model_override=model_override,
+    )
+
+    summary_text = reasoning_out.get("summary", "")
+    if "Error 503" in summary_text:
+        clip.status = "failed"
+        clip.stage = "503"
+        clip.error_message = "Error 503: Service Unavailable (AI model overloaded)"
+    elif "Error 429" in summary_text:
+        clip.status = "failed"
+        clip.stage = "429"
+        clip.error_message = "Error 429: API Quota Exceeded (Please wait 60s)"
+
+    # Determine the best, most descriptive claim text
+    reasoning_claim = (reasoning_out.get("claim") or "").strip()
+    mcie_claim = primary_claim.get("text") if primary_claim else None
+
+    if reasoning_claim and "no explicit claim detected" not in reasoning_claim.lower():
+        final_claim_text = reasoning_claim
+    elif mcie_claim and "no explicit claim detected" not in mcie_claim.lower():
+        final_claim_text = mcie_claim
+    else:
+        # Check native UI text / OCR text
+        ui_txt = (preproc_out.get("artifacts", {}).get("native_ui_text") or "").strip()
+        first_line = ui_txt.split("\n")[0].strip() if ui_txt else ""
+        if first_line and 5 <= len(first_line) <= 120:
+            final_claim_text = first_line
+        else:
+            final_claim_text = _clean_claim_text(None, reasoning_out.get("summary"))
 
     # Save Results
     new_verdict = Verdict(
         clip_id=clip_id,
         package_id=new_package.package_id,
-        claim_text=primary_claim_text,
+        claim_text=final_claim_text,
         verdict=reasoning_out["verdict"],
         confidence=reasoning_out["confidence"],
         summary=reasoning_out["summary"],
@@ -135,12 +235,31 @@ async def _execute_verification(db: AsyncSession, clip: Clip, preproc_out: dict,
         sources=reasoning_out["sources"]
     )
     db.add(new_verdict)
-    clip.status = "completed"
-    clip.stage = "completed"
+    if clip.status != "failed":
+        clip.status = "completed"
+        clip.stage = "completed"
     await db.commit()
 
 
-async def process_clip(clip_id: str, audio_path_override: str | None = None):
+async def _update_clip_stage(cid: str, stage_name: str):
+    try:
+        async with AsyncSessionLocal() as db_inner:
+            res = await db_inner.execute(select(Clip).where(Clip.clip_id == cid))
+            c = res.scalar_one_or_none()
+            if c:
+                c.stage = stage_name
+                await db_inner.commit()
+    except Exception:
+        pass
+
+
+async def process_clip(
+    clip_id: str,
+    audio_path_override: str | None = None,
+    use_search: bool | None = None,
+    api_key_override: str | None = None,
+    model_override: str | None = None,
+):
     try:
         async with AsyncSessionLocal() as db:
             clip_res = await db.execute(select(Clip).where(Clip.clip_id == clip_id))
@@ -148,11 +267,23 @@ async def process_clip(clip_id: str, audio_path_override: str | None = None):
             if not clip:
                 return
 
-            clip.stage = "preprocessing"
+            clip.stage = "speech"
             clip.error_message = None
             await db.commit()
-            preproc_out = await preprocessing_pipeline.run(clip.storage_path, audio_path_override=audio_path_override)
-            await _execute_verification(db, clip, preproc_out, clip_id)
+            preproc_out = await preprocessing_pipeline.run(
+                clip.storage_path,
+                audio_path_override=audio_path_override,
+                on_stage=lambda s: _update_clip_stage(clip_id, s),
+            )
+            await _execute_verification(
+                db,
+                clip,
+                preproc_out,
+                clip_id,
+                use_search=use_search,
+                api_key_override=api_key_override,
+                model_override=model_override,
+            )
 
     except Exception as exc:
         logger.exception("Error processing clip %s", clip_id)
@@ -172,6 +303,9 @@ async def process_capture(
     audio_path: str | None,
     keyframe_paths: list[str],
     native_ui_text: str | None = None,
+    use_search: bool | None = None,
+    api_key_override: str | None = None,
+    model_override: str | None = None,
 ):
     try:
         async with AsyncSessionLocal() as db:
@@ -180,7 +314,7 @@ async def process_capture(
             if not clip:
                 return
 
-            clip.stage = "preprocessing"
+            clip.stage = "speech"
             clip.error_message = None
             await db.commit()
 
@@ -194,8 +328,17 @@ async def process_capture(
                 artifact_dir=artifact_dir,
                 native_ui_text=native_ui_text,
                 keyframe_interval_sec=2.0,
+                on_stage=lambda s: _update_clip_stage(clip_id, s),
             )
-            await _execute_verification(db, clip, preproc_out, clip_id)
+            await _execute_verification(
+                db,
+                clip,
+                preproc_out,
+                clip_id,
+                use_search=use_search,
+                api_key_override=api_key_override,
+                model_override=model_override,
+            )
 
     except Exception as exc:
         logger.exception("Error processing capture %s", clip_id)
@@ -216,8 +359,18 @@ async def upload_capture(
     audio: UploadFile = File(None),
     keyframes: list[UploadFile] = File(...),
     native_ui_text: str | None = Form(None),
+    use_search: bool | None = Form(None),
+    x_use_search: str | None = Header(None, alias="X-Use-Search"),
+    x_gemini_api_key: str | None = Header(None, alias="X-Gemini-Api-Key"),
+    x_gemini_model: str | None = Header(None, alias="X-Gemini-Model"),
     db: AsyncSession = Depends(get_db),
 ):
+    eff_search: bool | None = None
+    if use_search is not None:
+        eff_search = use_search
+    elif x_use_search is not None:
+        eff_search = x_use_search.strip().lower() in ("true", "1", "yes")
+
     clip_id = str(uuid.uuid4())
     capture_dir = UPLOADS_DIR / f"{clip_id}_capture"
     capture_dir.mkdir(parents=True, exist_ok=True)
@@ -254,6 +407,9 @@ async def upload_capture(
         saved_audio_path,
         saved_keyframe_paths,
         native_ui_text,
+        eff_search,
+        x_gemini_api_key,
+        x_gemini_model,
     )
 
     return ClipUploadResponse(clip_id=clip_id)
@@ -264,8 +420,15 @@ async def upload_clip(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     audio: UploadFile = File(None),
+    x_use_search: str | None = Header(None, alias="X-Use-Search"),
+    x_gemini_api_key: str | None = Header(None, alias="X-Gemini-Api-Key"),
+    x_gemini_model: str | None = Header(None, alias="X-Gemini-Model"),
     db: AsyncSession = Depends(get_db),
 ):
+    eff_search: bool | None = None
+    if x_use_search is not None:
+        eff_search = x_use_search.strip().lower() in ("true", "1", "yes")
+
     if file.content_type not in ALLOWED_VIDEO_TYPES:
         raise HTTPException(status_code=415, detail="Only MP4, MOV, and WebM video uploads are supported.")
 
@@ -307,7 +470,14 @@ async def upload_clip(
     db.add(new_clip)
     await db.commit()
 
-    background_tasks.add_task(process_clip, clip_id, saved_audio_path)
+    background_tasks.add_task(
+        process_clip,
+        clip_id,
+        saved_audio_path,
+        eff_search,
+        x_gemini_api_key,
+        x_gemini_model,
+    )
 
     return ClipUploadResponse(clip_id=clip_id)
 
@@ -348,7 +518,7 @@ async def get_clip_verdict(clip_id: str, db: AsyncSession = Depends(get_db)):
             short_summary = " ".join(parts[:2]) if len(parts) > 2 else summary_text
 
         claims.append(ClaimVerdict(
-            claim_text=v.claim_text or "Unknown claim",
+            claim_text=_clean_claim_text(v.claim_text, summary_text),
             verdict=v.verdict,
             confidence=int(v.confidence) if v.confidence is not None else 0,
             summary=summary_text,
@@ -360,7 +530,7 @@ async def get_clip_verdict(clip_id: str, db: AsyncSession = Depends(get_db)):
 
 @router.get("/history", response_model=HistoryResponse)
 async def get_history(
-    limit: int = Query(default=50, ge=1, le=100),
+    limit: int = Query(default=1000, ge=1, le=10000),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
@@ -395,8 +565,8 @@ async def get_history(
         results.append(HistoryItem(
             clip_id=v.clip_id,
             verdict=v.verdict,
-            generated_at=v.generated_at.isoformat(),
-            claim_text=v.claim_text or "No claim detected",
+            generated_at=(v.generated_at.replace(tzinfo=timezone.utc).isoformat() if v.generated_at and v.generated_at.tzinfo is None else (v.generated_at.isoformat() if v.generated_at else "")),
+            claim_text=_clean_claim_text(v.claim_text, summary_text),
             confidence=int(v.confidence) if v.confidence is not None else 0,
             summary=summary_text,
             short_summary=short_summary or summary_text,
